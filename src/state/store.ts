@@ -225,20 +225,59 @@ export function useDocument(): DocState {
   useEffect(() => {
     let active = true;
     let pushTimer: ReturnType<typeof setTimeout> | undefined;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let pushRetryTimer: ReturnType<typeof setTimeout> | undefined;
     let unlisten: (() => void) | undefined;
     let lastKickMs = 0;
     const RESUME_SYNC_MIN_MS = 15_000;
 
-    const onChange = () => {
-      clearTimeout(pushTimer);
-      pushTimer = setTimeout(() => { void api.safPush().catch(() => {}); }, 1000);
+    // A Google Drive SAF write can fail transiently right after launch/resume
+    // with a raw I/O error (e.g. "Software caused connection abort (os error
+    // 103)") while a manual Sync now seconds later succeeds (#267). Retry those
+    // automatically; sync is pull-then-push and never pushes after a failed
+    // pull, so a retry is safe. Non-I/O warnings (invalid remote) aren't retried.
+    const TRANSIENT_SAF_ERROR = /\(os error \d+\)/;
+    const SAF_RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
+    const isTransient = (err: string | null) => !!err && TRANSIENT_SAF_ERROR.test(err);
+    let syncing = false;
+    // Set when a retry run ends still failing. Until a launch/resume sync
+    // succeeds, push failures stop starting new runs — otherwise a persistently
+    // failing push (each sync's import re-triggers one) would retry forever.
+    let lastRunFailed = false;
+
+    const runSafSync = async () => {
+      for (let attempt = 0; active; attempt++) {
+        const status = await api.safSyncNow();
+        const failed = isTransient(status.last_error);
+        if (!failed || attempt >= SAF_RETRY_DELAYS_MS.length) {
+          lastRunFailed = failed;
+          return;
+        }
+        await new Promise((r) => { retryTimer = setTimeout(r, SAF_RETRY_DELAYS_MS[attempt]); });
+      }
     };
 
     const kickSafSync = (force = false) => {
       const now = Date.now();
-      if (!force && now - lastKickMs < RESUME_SYNC_MIN_MS) return;
+      if (syncing || (!force && now - lastKickMs < RESUME_SYNC_MIN_MS)) return;
       lastKickMs = now;
-      void api.safSyncNow().catch(() => {});
+      syncing = true;
+      void runSafSync().catch(() => {}).finally(() => { syncing = false; });
+    };
+
+    // The debounced push after a local change (including one imported by the
+    // on-open pull) writes to Drive too; on a transient failure, hand off to the
+    // retrying sync, which pushes again after re-pulling. Skipped while a run is
+    // in flight (it pushes anyway) or after a run already gave up.
+    const onChange = () => {
+      clearTimeout(pushTimer);
+      pushTimer = setTimeout(() => {
+        void api.safPush().then((status) => {
+          if (!active || syncing || lastRunFailed || !isTransient(status.last_error)) return;
+          clearTimeout(pushRetryTimer);
+          pushRetryTimer = setTimeout(() => kickSafSync(true), SAF_RETRY_DELAYS_MS[0]);
+        }).catch(() => {});
+      }, 1000);
     };
 
     const onResume = () => {
@@ -256,6 +295,8 @@ export function useDocument(): DocState {
     return () => {
       active = false;
       clearTimeout(pushTimer);
+      clearTimeout(retryTimer);
+      clearTimeout(pushRetryTimer);
       document.removeEventListener("visibilitychange", onResume);
       window.removeEventListener("focus", onResume);
       unlisten?.();
