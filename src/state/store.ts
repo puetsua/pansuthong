@@ -235,17 +235,19 @@ export function useDocument(): DocState {
     // A Google Drive SAF write can fail transiently right after launch/resume
     // with a raw I/O error (e.g. "Software caused connection abort (os error
     // 103)") while a manual Sync now seconds later succeeds (#267). Retry those
-    // automatically; sync is pull-then-push and never pushes after a failed
-    // pull, so a retry is safe. Only connection-style errno values are retried
-    // (EIO, EPIPE, ECONNABORTED, ECONNRESET, ENOTCONN, ETIMEDOUT); permanent ones
-    // (missing file, no permission, disk full) and non-I/O warnings aren't.
+    // automatically. Each attempt is a full pull-then-push that only publishes
+    // this device's own replica, so repeating one is safe. Only connection-style
+    // errno values are retried (EIO, EPIPE, ECONNABORTED, ECONNRESET, ENOTCONN,
+    // ETIMEDOUT); permanent ones (missing file, no permission, disk full) and
+    // non-I/O warnings aren't.
     const TRANSIENT_SAF_ERROR = /\(os error (5|32|103|104|107|110)\)/;
     const SAF_RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
     const isTransient = (err: string | null) => !!err && TRANSIENT_SAF_ERROR.test(err);
     let syncing = false;
-    // Set when a retry run ends still failing. Until a sync or push succeeds,
-    // push failures stop starting new runs — otherwise a persistently
-    // failing push (each sync's import re-triggers one) would retry forever.
+    // Set when a retry run ends still failing. Until a launch/resume sync or a
+    // clean push clears it, push failures stop starting new runs — otherwise a
+    // persistently failing push (each sync's import re-triggers one) would
+    // retry forever.
     let lastRunFailed = false;
 
     const runSafSync = async () => {

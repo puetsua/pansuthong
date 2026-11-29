@@ -498,7 +498,9 @@ fn read_merged_remote(backend: &dyn SafBackend) -> Result<(Option<Document>, Vec
                 },
                 Err(e) => {
                     eprintln!("saf: skipping unreadable replica {name}: {e}");
-                    skipped.push(name);
+                    // Keep the I/O error (its "(os error N)") so the frontend
+                    // retries a transient read (#267).
+                    skipped.push(format!("{name} ({e})"));
                 }
             }
         }
