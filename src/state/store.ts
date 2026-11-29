@@ -226,6 +226,7 @@ export function useDocument(): DocState {
     let active = true;
     let pushTimer: ReturnType<typeof setTimeout> | undefined;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let wakeRetry: (() => void) | undefined;
     let pushRetryTimer: ReturnType<typeof setTimeout> | undefined;
     let unlisten: (() => void) | undefined;
     let lastKickMs = 0;
@@ -261,7 +262,11 @@ export function useDocument(): DocState {
           lastRunFailed = failed;
           return;
         }
-        await new Promise((r) => { retryTimer = setTimeout(r, SAF_RETRY_DELAYS_MS[attempt]); });
+        // Cleanup resolves the wait early (via wakeRetry) so the loop exits.
+        await new Promise<void>((r) => {
+          wakeRetry = r;
+          retryTimer = setTimeout(r, SAF_RETRY_DELAYS_MS[attempt]);
+        });
       }
     };
 
@@ -270,6 +275,7 @@ export function useDocument(): DocState {
       if (syncing || (!force && now - lastKickMs < RESUME_SYNC_MIN_MS)) return;
       lastKickMs = now;
       syncing = true;
+      clearTimeout(pushRetryTimer); // this run pushes anyway
       void runSafSync().finally(() => { syncing = false; });
     };
 
@@ -282,7 +288,7 @@ export function useDocument(): DocState {
       pushTimer = setTimeout(() => {
         void api.safPush().then((status) => {
           const failed = isTransient(status.last_error);
-          if (!failed) lastRunFailed = false;
+          if (!status.last_error) lastRunFailed = false;
           if (!active || syncing || lastRunFailed || !failed) return;
           clearTimeout(pushRetryTimer);
           pushRetryTimer = setTimeout(() => kickSafSync(true), SAF_RETRY_DELAYS_MS[0]);
@@ -306,6 +312,7 @@ export function useDocument(): DocState {
       active = false;
       clearTimeout(pushTimer);
       clearTimeout(retryTimer);
+      wakeRetry?.();
       clearTimeout(pushRetryTimer);
       document.removeEventListener("visibilitychange", onResume);
       window.removeEventListener("focus", onResume);
