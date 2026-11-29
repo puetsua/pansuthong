@@ -225,20 +225,77 @@ export function useDocument(): DocState {
   useEffect(() => {
     let active = true;
     let pushTimer: ReturnType<typeof setTimeout> | undefined;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let wakeRetry: (() => void) | undefined;
+    let pushRetryTimer: ReturnType<typeof setTimeout> | undefined;
     let unlisten: (() => void) | undefined;
     let lastKickMs = 0;
     const RESUME_SYNC_MIN_MS = 15_000;
 
-    const onChange = () => {
-      clearTimeout(pushTimer);
-      pushTimer = setTimeout(() => { void api.safPush().catch(() => {}); }, 1000);
+    // A Google Drive SAF write can fail transiently right after launch/resume
+    // with a raw I/O error (e.g. "Software caused connection abort (os error
+    // 103)") while a manual Sync now seconds later succeeds (#267). Retry those
+    // automatically. Each attempt is a full pull-then-push that only publishes
+    // this device's own replica, so repeating one is safe. Only connection-style
+    // errno values are retried (EIO, EPIPE, ECONNABORTED, ECONNRESET, ENOTCONN,
+    // ETIMEDOUT); permanent ones (missing file, no permission, disk full) and
+    // non-I/O warnings aren't.
+    const TRANSIENT_SAF_ERROR = /\(os error (5|32|103|104|107|110)\)/;
+    const SAF_RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
+    const isTransient = (err: string | null) => !!err && TRANSIENT_SAF_ERROR.test(err);
+    let syncing = false;
+    // Set when a retry run ends still failing. Until a launch/resume sync or a
+    // clean push clears it, push failures stop starting new runs — otherwise a
+    // persistently failing push (each sync's import re-triggers one) would
+    // retry forever.
+    let lastRunFailed = false;
+
+    const runSafSync = async () => {
+      for (let attempt = 0; active; attempt++) {
+        let failed: boolean;
+        try {
+          failed = isTransient((await api.safSyncNow()).last_error);
+        } catch (e) {
+          console.warn("SAF sync failed", e);
+          failed = true; // a rejected call counts as a failed attempt
+        }
+        if (!active) return;
+        if (!failed || attempt >= SAF_RETRY_DELAYS_MS.length) {
+          lastRunFailed = failed;
+          return;
+        }
+        // Cleanup resolves the wait early (via wakeRetry) so the loop exits.
+        await new Promise<void>((r) => {
+          wakeRetry = r;
+          retryTimer = setTimeout(r, SAF_RETRY_DELAYS_MS[attempt]);
+        });
+      }
     };
 
     const kickSafSync = (force = false) => {
       const now = Date.now();
-      if (!force && now - lastKickMs < RESUME_SYNC_MIN_MS) return;
+      if (syncing || (!force && now - lastKickMs < RESUME_SYNC_MIN_MS)) return;
       lastKickMs = now;
-      void api.safSyncNow().catch(() => {});
+      syncing = true;
+      clearTimeout(pushRetryTimer); // this run pushes anyway
+      void runSafSync().finally(() => { syncing = false; });
+    };
+
+    // The debounced push after a local change (including one imported by the
+    // on-open pull) writes to Drive too; on a transient failure, hand off to the
+    // retrying sync, which pushes again after re-pulling. Skipped while a run is
+    // in flight (it pushes anyway) or after a run already gave up.
+    const onChange = () => {
+      clearTimeout(pushTimer);
+      pushTimer = setTimeout(() => {
+        void api.safPush().then((status) => {
+          const failed = isTransient(status.last_error);
+          if (!status.last_error) lastRunFailed = false;
+          if (!active || syncing || lastRunFailed || !failed) return;
+          clearTimeout(pushRetryTimer);
+          pushRetryTimer = setTimeout(() => kickSafSync(true), SAF_RETRY_DELAYS_MS[0]);
+        }).catch(() => {});
+      }, 1000);
     };
 
     const onResume = () => {
@@ -256,6 +313,9 @@ export function useDocument(): DocState {
     return () => {
       active = false;
       clearTimeout(pushTimer);
+      clearTimeout(retryTimer);
+      wakeRetry?.();
+      clearTimeout(pushRetryTimer);
       document.removeEventListener("visibilitychange", onResume);
       window.removeEventListener("focus", onResume);
       unlisten?.();

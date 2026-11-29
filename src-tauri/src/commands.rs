@@ -2941,10 +2941,19 @@ pub fn saf_sync_now(
     // Only push if the pull SUCCEEDED: if the remote couldn't be read, pushing now
     // would overwrite it with this device's copy (the Google Drive data-loss bug).
     let (pull_ok, status) = saf_run_pull(&app, &state, &saf);
-    if pull_ok {
-        saf_run_push(&app, &state, &saf)
-    } else {
-        status
+    if !pull_ok {
+        return status;
+    }
+    let pushed = saf_run_push(&app, &state, &saf);
+    // A successful push clears last_error; keep the pull's non-fatal warning
+    // (invalid replica, or a transient read error the frontend retries on, #267)
+    // instead of reporting a clean sync.
+    match status.last_error {
+        Some(warning) if pushed.last_error.is_none() => {
+            saf.inner.lock().unwrap_or_else(|e| e.into_inner()).last_error = Some(warning);
+            saf.status(pushed.conflict_count)
+        }
+        _ => pushed,
     }
 }
 

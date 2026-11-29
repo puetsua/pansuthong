@@ -498,7 +498,9 @@ fn read_merged_remote(backend: &dyn SafBackend) -> Result<(Option<Document>, Vec
                 },
                 Err(e) => {
                     eprintln!("saf: skipping unreadable replica {name}: {e}");
-                    skipped.push(name);
+                    // Keep the I/O error (its "(os error N)") so the frontend
+                    // retries a transient read (#267).
+                    skipped.push(format!("{name} ({e})"));
                 }
             }
         }
@@ -606,6 +608,15 @@ pub mod android {
         crate::error::AppError::Invalid(format!("saf: {e}"))
     }
 
+    /// Like `saferr`, but names the failing step and file so a sync error in
+    /// the UI says which SAF call broke (#267).
+    fn saferr_at<'a, E: std::fmt::Display>(
+        op: &'static str,
+        name: &'a str,
+    ) -> impl FnOnce(E) -> crate::error::AppError + 'a {
+        move |e| crate::error::AppError::Invalid(format!("saf: {op} {name}: {e}"))
+    }
+
     /// Real SAF backend bound to a picked folder URI.
     pub struct AndroidSafBackend<'a> {
         pub app: &'a AppHandle,
@@ -630,7 +641,7 @@ pub mod android {
             // a transient failure overwrite an existing remote.
             let present = fs
                 .read_dir(&self.folder)
-                .map_err(saferr)?
+                .map_err(saferr_at("list", "folder"))?
                 .into_iter()
                 .any(|e| matches!(e, Entry::File { name, .. } if name == BASE_FILENAME));
             if !present {
@@ -638,8 +649,8 @@ pub mod android {
             }
             let uri = fs
                 .resolve_file_uri(&self.folder, BASE_FILENAME)
-                .map_err(saferr)?;
-            Ok(Some(fs.read(&uri).map_err(saferr)?))
+                .map_err(saferr_at("resolve", BASE_FILENAME))?;
+            Ok(Some(fs.read(&uri).map_err(saferr_at("read", BASE_FILENAME))?))
         }
         fn write_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
             let fs = self.app.android_fs();
@@ -649,20 +660,20 @@ pub mod android {
                     // create_new_file creates parent dirs for nested paths like
                     // `attachments_dev/attachment_….bin`.
                     fs.create_new_file(&self.folder, name, mime_for_name(name))
-                        .map_err(saferr)?
+                        .map_err(saferr_at("create", name))?
                 }
             };
-            fs.write(&uri, bytes).map_err(saferr)
+            fs.write(&uri, bytes).map_err(saferr_at("write", name))
         }
         fn list_file_names(&self) -> Result<Vec<String>> {
             let fs = self.app.android_fs();
-            let entries = fs.read_dir(&self.folder).map_err(saferr)?;
+            let entries = fs.read_dir(&self.folder).map_err(saferr_at("list", "folder"))?;
             let mut names = Vec::new();
             for e in entries {
                 match e {
                     Entry::File { name, .. } => names.push(name),
                     Entry::Dir { name, uri, .. } if is_attachments_subdir(&name) => {
-                        let inner = fs.read_dir(&uri).map_err(saferr)?;
+                        let inner = fs.read_dir(&uri).map_err(saferr_at("list", &name))?;
                         for child in inner {
                             if let Entry::File { name: file, .. } = child {
                                 names.push(format!("{name}/{file}"));
@@ -676,8 +687,8 @@ pub mod android {
         }
         fn read_file(&self, name: &str) -> Result<Vec<u8>> {
             let fs = self.app.android_fs();
-            let uri = fs.resolve_file_uri(&self.folder, name).map_err(saferr)?;
-            fs.read(&uri).map_err(saferr)
+            let uri = fs.resolve_file_uri(&self.folder, name).map_err(saferr_at("resolve", name))?;
+            fs.read(&uri).map_err(saferr_at("read", name))
         }
         fn delete_file(&self, name: &str) -> Result<()> {
             let fs = self.app.android_fs();
