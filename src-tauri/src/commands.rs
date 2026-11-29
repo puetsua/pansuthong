@@ -2839,7 +2839,11 @@ fn saf_run_push(
                     }
                     saf_persist(state, saf); // persist the advanced last_synced_hash
                 }
-                Ok(None) => {}
+                // Nothing new to publish, but the push (attachments/history
+                // mirror) succeeded, so an earlier error is no longer current.
+                Ok(None) => {
+                    saf.inner.lock().unwrap_or_else(|e| e.into_inner()).last_error = None;
+                }
                 Err(e) => {
                     saf.inner.lock().unwrap_or_else(|e| e.into_inner()).last_error = Some(e.to_string());
                 }

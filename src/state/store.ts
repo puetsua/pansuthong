@@ -235,20 +235,28 @@ export function useDocument(): DocState {
     // with a raw I/O error (e.g. "Software caused connection abort (os error
     // 103)") while a manual Sync now seconds later succeeds (#267). Retry those
     // automatically; sync is pull-then-push and never pushes after a failed
-    // pull, so a retry is safe. Non-I/O warnings (invalid remote) aren't retried.
-    const TRANSIENT_SAF_ERROR = /\(os error \d+\)/;
+    // pull, so a retry is safe. Only connection-style errno values are retried
+    // (EIO, EPIPE, ECONNABORTED, ECONNRESET, ENOTCONN, ETIMEDOUT); permanent ones
+    // (missing file, no permission, disk full) and non-I/O warnings aren't.
+    const TRANSIENT_SAF_ERROR = /\(os error (5|32|103|104|107|110)\)/;
     const SAF_RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
     const isTransient = (err: string | null) => !!err && TRANSIENT_SAF_ERROR.test(err);
     let syncing = false;
-    // Set when a retry run ends still failing. Until a launch/resume sync
-    // succeeds, push failures stop starting new runs — otherwise a persistently
+    // Set when a retry run ends still failing. Until a sync or push succeeds,
+    // push failures stop starting new runs — otherwise a persistently
     // failing push (each sync's import re-triggers one) would retry forever.
     let lastRunFailed = false;
 
     const runSafSync = async () => {
       for (let attempt = 0; active; attempt++) {
-        const status = await api.safSyncNow();
-        const failed = isTransient(status.last_error);
+        let failed: boolean;
+        try {
+          failed = isTransient((await api.safSyncNow()).last_error);
+        } catch (e) {
+          console.warn("SAF sync failed", e);
+          failed = true; // a rejected call counts as a failed attempt
+        }
+        if (!active) return;
         if (!failed || attempt >= SAF_RETRY_DELAYS_MS.length) {
           lastRunFailed = failed;
           return;
@@ -262,7 +270,7 @@ export function useDocument(): DocState {
       if (syncing || (!force && now - lastKickMs < RESUME_SYNC_MIN_MS)) return;
       lastKickMs = now;
       syncing = true;
-      void runSafSync().catch(() => {}).finally(() => { syncing = false; });
+      void runSafSync().finally(() => { syncing = false; });
     };
 
     // The debounced push after a local change (including one imported by the
@@ -273,7 +281,9 @@ export function useDocument(): DocState {
       clearTimeout(pushTimer);
       pushTimer = setTimeout(() => {
         void api.safPush().then((status) => {
-          if (!active || syncing || lastRunFailed || !isTransient(status.last_error)) return;
+          const failed = isTransient(status.last_error);
+          if (!failed) lastRunFailed = false;
+          if (!active || syncing || lastRunFailed || !failed) return;
           clearTimeout(pushRetryTimer);
           pushRetryTimer = setTimeout(() => kickSafSync(true), SAF_RETRY_DELAYS_MS[0]);
         }).catch(() => {});

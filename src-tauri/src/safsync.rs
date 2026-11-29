@@ -639,7 +639,7 @@ pub mod android {
             // a transient failure overwrite an existing remote.
             let present = fs
                 .read_dir(&self.folder)
-                .map_err(saferr)?
+                .map_err(saferr_at("list", "folder"))?
                 .into_iter()
                 .any(|e| matches!(e, Entry::File { name, .. } if name == BASE_FILENAME));
             if !present {
@@ -647,8 +647,8 @@ pub mod android {
             }
             let uri = fs
                 .resolve_file_uri(&self.folder, BASE_FILENAME)
-                .map_err(saferr)?;
-            Ok(Some(fs.read(&uri).map_err(saferr)?))
+                .map_err(saferr_at("resolve", BASE_FILENAME))?;
+            Ok(Some(fs.read(&uri).map_err(saferr_at("read", BASE_FILENAME))?))
         }
         fn write_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
             let fs = self.app.android_fs();
